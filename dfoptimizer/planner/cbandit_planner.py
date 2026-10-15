@@ -2171,10 +2171,31 @@ class CoordinateBanditPlanner(StepVerifyMixin):
             # A2(1): an exact tie for the best score carries no directional prediction.
             tied = [d for d in detail if d["level"] != best and d["score"] is not None
                     and d["level"] != current and d["score"] == _rounded(best_score)]
+            # Untried arms share one prior and one bonus, so two untried candidates ALWAYS tie. A tie
+            # leaves the DIRECTION undetermined only when the tied levels lie on opposite sides of the
+            # incumbent. Same-side ties (e.g. an off-grid incumbent 8 snapped to grid 9, against the
+            # geometric raise 18) all predict "raise"; the smallest step is the conservative choice.
+            if tied and self._tie_same_side(current, best, tied):
+                near = min([best] + [d["level"] for d in tied],
+                           key=lambda lv: abs(_num(lv) - _num(current)))
+                self._last_pick_note = None
+                return near, detail
             if tied:
                 self._last_pick_note = "tie_no_prediction:%s~%s" % (best, tied[0]["level"])
                 return current, detail
         return best, detail
+
+    @staticmethod
+    def _tie_same_side(current, best, tied) -> bool:
+        """True when `best` and every tied level are numeric and strictly on one side of `current`."""
+        try:
+            side = (float(best) > float(current)) - (float(best) < float(current))
+            if side == 0:
+                return False
+            return all(((float(d["level"]) > float(current)) - (float(d["level"]) < float(current))) == side
+                       for d in tied)
+        except (TypeError, ValueError):
+            return False
 
     def _move_cost(self, short: str, value) -> float:
         """Seconds to move `short` to `value`, from the knob's own declaration. 0 for no move.
