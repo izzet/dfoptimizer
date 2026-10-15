@@ -208,10 +208,21 @@ class StepVerifyMixin:
         """
         if not self._sv_enabled() or delta is None or delta <= 0.0:
             return None
-        x, w = self._sv_segment("wall", self._sv_current_segment_start(), float("inf"))
+        # SIZE ON THE SAMPLE THE VERDICT USES: the verdict (`_sv_verdict`) compares steady-only segments, so
+        # the required sample is derived from the same steady-only steps. Epoch-head and cold steps are
+        # excluded from the verdict and must not inflate the spread that sizes it.
+        x, w = self._sv_segment("wall", self._sv_current_segment_start(), float("inf"), steady_only=True)
         if len(x) < 2:
             return None
         L, sigma = sv.effective_blocks(x)
+        # With blocks of length L > 1 the unit of the power rule is the BLOCK MEAN: its spread, not the
+        # per-step spread, is what `blocks` resolves. Using the per-step sd with L-step blocks counts the
+        # within-block variation twice and grew the requirement from tens to ~20000 steps once an epoch
+        # period was detected (compound qual, window 11 onward). Needs >= 4 whole blocks; else per-step sd.
+        if L > 1 and len(x) >= 4 * L:
+            k = len(x) // L
+            bm = np.average(x[: k * L].reshape(k, L), axis=1, weights=w[: k * L].reshape(k, L))
+            sigma = float(np.std(bm, ddof=1))
         z = self._z(1.0 - self._alpha / 2.0) + self._z(self._power)
         blocks = int(math.ceil((z * sigma / float(delta)) ** 2)) if sigma > 0 else 1
         need = max(blocks * L, self._min_samples, 2 * L)

@@ -2989,14 +2989,17 @@ class CoordinateBanditPlanner(StepVerifyMixin):
                         # it cannot amortise.
                         verifiable = bool(vwhy.get("reachable", True)) and (
                             bool(rem_w) or not self._horizon_weight)
+                        # The per-step path reports `n_required_steps` (the window-mean path `n_required`);
+                        # logging only the latter printed None for every per-step decision.
+                        _n_req = vwhy.get("n_required", vwhy.get("n_required_steps"))
                         delta_last = {"delta": _rounded(delta), "source": delta_src,
-                                      "n_required": vwhy.get("n_required"),
+                                      "n_required": _n_req,
                                       "verifiable": verifiable}
                         if not verifiable:
                             tried.append({"knob": cand_short,
                                           "verdict": "unverifiable_in_horizon",
                                           "escalation": "n_required=%s horizon=%s"
-                                                        % (vwhy.get("n_required"),
+                                                        % (_n_req,
                                                            vwhy.get("horizon") or rem_w)})
                             if short is None:
                                 short, cur, choice, detail, why = (
