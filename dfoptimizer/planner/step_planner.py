@@ -52,6 +52,8 @@ class StepVerifyMixin:
         self._tried: Dict[tuple, str] = {}        # (short, from, to, other knobs) -> 'better' | 'worse' (measured)
         self._sv_last: Dict[str, dict] = {}       # per knob, the latest verdict record (for logs/tests)
         self._sv_absent_logged = False
+        self._sv_epoch: Dict[int, int] = {}       # native window -> writer epoch index (whole-epoch evidence)
+        self._sv_epoch_head: set = set()          # windows that contain an epoch's first step
 
     # ------------------------------------------------------------------ ingestion
     def _sv_ingest(self, window: int, m: dict) -> None:
@@ -64,10 +66,19 @@ class StepVerifyMixin:
                 ss.window = window
                 self._tl.append(ss)
                 self._sv_steady[window] = self._sv_steady_mask(ss, m)
+                try:
+                    if m.get("verification_epoch_index") is not None and m.get("planner_history_ready") != 0:
+                        self._sv_epoch[window] = int(m["verification_epoch_index"])
+                        if m.get("step_min") is not None and float(m["step_min"]) == 1.0:
+                            self._sv_epoch_head.add(window)
+                except (TypeError, ValueError):
+                    pass
                 if len(self._tl) > _TIMELINE_WINDOWS:
                     del self._tl[: len(self._tl) - _TIMELINE_WINDOWS]
                     retained = {s.window for s in self._tl}
                     self._sv_steady = {w: mask for w, mask in self._sv_steady.items() if w in retained}
+                    self._sv_epoch = {w: e for w, e in self._sv_epoch.items() if w in retained}
+                    self._sv_epoch_head &= retained
         elif not self._sv_absent_logged and m.get("liveflow_v1_attribution") == 1.0:
             self._sv_absent_logged = True
             logger.info("optimizer.verify.step_series_absent", window=window,
@@ -234,6 +245,52 @@ class StepVerifyMixin:
             why.update(reachable=True, reason="derived")
         return need, why
 
+    # ------------------------------------------------------------------ whole-epoch evidence
+    _T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228}
+
+    def _sv_epoch_means(self, lo_excl: float, hi_incl: float) -> List[float]:
+        """Mean step time (head INCLUDED) of every epoch whose ingested windows lie wholly in (lo, hi].
+
+        The steady mask removes the first steps of each epoch, which is where a pipeline-restarting knob
+        (worker pool, prefetch depth) pays its cost. This series keeps them. An epoch counts only when it
+        contains its first step (a window with step_min == 1) and is not the cold epoch 0.
+        """
+        by: Dict[int, list] = {}
+        for ss in self._tl:
+            e = self._sv_epoch.get(ss.window)
+            if e is None or "wall" not in ss.series:
+                continue
+            by.setdefault(e, []).append(ss)
+        out = []
+        for e in sorted(by):
+            wins = by[e]
+            if not any(ss.window in self._sv_epoch_head for ss in wins):
+                continue
+            if any(ss.first <= lo_excl or ss.last > hi_incl for ss in wins):
+                continue
+            w = np.concatenate([ss.weights for ss in wins])
+            x = np.concatenate([ss.series["wall"] for ss in wins])
+            if w.sum() > 0:
+                out.append(float(np.sum(x * w) / np.sum(w)))
+        return out
+
+    def _sv_epoch_ci(self, before: List[float], after: List[float]) -> Optional[dict]:
+        """Welch interval on mean(after) - mean(before) over per-epoch means; >=2 epochs each side."""
+        if len(before) < 2 or len(after) < 2:
+            return None
+        b, a = np.asarray(before, dtype=float), np.asarray(after, dtype=float)
+        vb, va = b.var(ddof=1) / len(b), a.var(ddof=1) / len(a)
+        se = math.sqrt(vb + va)
+        d = float(a.mean() - b.mean())
+        if se <= 0.0:
+            lo = hi = d
+        else:
+            df = max(int(round((vb + va) ** 2 / ((vb ** 2) / (len(b) - 1) + (va ** 2) / (len(a) - 1)))), 1)
+            t = self._T975.get(df, 1.96 if df > 10 else self._T975[10])
+            lo, hi = d - t * se, d + t * se
+        return {"est": d, "lo": lo, "hi": hi, "n_before": len(b), "n_after": len(a),
+                "mean_before": float(b.mean()), "mean_after": float(a.mean())}
+
     # ------------------------------------------------------------------ verification
     def _sv_verdict(self, short: str, old_value, cur, change_step: int, window: int,
                     delta: Optional[float] = None) -> Optional[str]:
@@ -268,6 +325,14 @@ class StepVerifyMixin:
         exp_ci = sv.diff_ci(exp_pre, exp_post, wx_pre, wx_post) if len(exp_pre) and len(exp_post) else None
         verdict = sv.verdict(wall_ci, self._min_samples)
         reason = verdict
+        # WHOLE-EPOCH, HEAD-INCLUSIVE EVIDENCE. The comparison above is steady-only, so a move whose cost is
+        # the epoch-start stall (pipeline respawn) can look neutral or better there while every epoch is slower
+        # (compound qual3: prefetch 12->17, steady body -0.03 s, epoch total +11 s). A move whose per-epoch
+        # mean step time (heads included) is significantly WORSE after the apply is not confirmed and is
+        # reverted, whatever the steady-state interval says.
+        epoch_ci = self._sv_epoch_ci(self._sv_epoch_means(prev, change_step), self._sv_epoch_means(change_step, nxt))
+        if epoch_ci is not None and epoch_ci["lo"] > 0.0 and verdict in ("confirm", "collect"):
+            verdict, reason = "revert", "epoch_total_worse"
         n_post = int(w_post.sum())
         if verdict == "collect" and exp_ci is not None:
             if exp_ci["n_after"] >= max(self._min_samples, 2 * exp_ci["L_after"]) and exp_ci["lo"] > 0.0:
@@ -280,7 +345,7 @@ class StepVerifyMixin:
         rec = {"window": window, "knob": short, "from": old_value, "to": cur, "applied_step": change_step,
                "pre_steps": [prev + 1, change_step], "post_until": None if nxt == float("inf") else nxt,
                "target_series": key, "step_ci": wall_ci, "exposure_ci": exp_ci, "verdict": verdict, "reason": reason,
-               "n_post": n_post, "n_pre": int(w_pre.sum())}
+               "n_post": n_post, "n_pre": int(w_pre.sum()), "epoch_ci": epoch_ci}
         self._sv_last[short] = rec
         logger.info("optimizer.cbandit.step_verify", **{k: (_clean(v)) for k, v in rec.items()})
         if verdict in ("confirm", "revert") and reason in ("confirm", "revert", "own_exposure_rose") or verdict == "confirm":

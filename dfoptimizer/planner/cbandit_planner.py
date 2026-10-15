@@ -121,6 +121,7 @@ class CoordinateBanditPlanner(StepVerifyMixin):
         self._applied_changes = []
         self._physical_latest_cfg = None
         self._physical_changes = []
+        self._expected_revert = {}   # knob -> value this planner's own revert plan restores (not an external move)
         self._observation_first_steps = {}
         self._total_pulls = 0
         # UCB exploration weight. Scales the confidence radius; 0 makes this pure greedy descent.
@@ -774,6 +775,8 @@ class CoordinateBanditPlanner(StepVerifyMixin):
                         if _was is not None:
                             self._refine[short] = cfg[short] < _was
                         self._physical_change_old[(short, step)] = _was
+                        if _was is not None and self._sv_active():
+                            self._register_external_move(short, _was, cfg[short], window)
                         if self._sv_active():
                             # Per-step verdicts, not pooled arms, are the evidence about an interacting
                             # configuration: every other knob's arm samples (keyed by that knob's value alone)
@@ -804,6 +807,30 @@ class CoordinateBanditPlanner(StepVerifyMixin):
             if after:
                 cfg[short] = value
         return cfg
+
+    def _register_external_move(self, short, old, new, window) -> None:
+        """A change of `short` that this planner did not make is an unverified move in flight here too.
+
+        Every node runs its own planner and the collective apply takes any node's proposal, so a move
+        proposed by 11 of 16 nodes reached the other 5 only as a changed physical vector (compound
+        qual3: `move_superseded`, no verdict held), and those nodes went on to move other knobs while the
+        change was unverified. Registering it makes `_inflight_move` hold on every node and runs the
+        per-step verdict on the shared series, so all nodes reach the same confirm/revert.
+        """
+        if old is None or old == new or short in self._relocating:
+            return
+        entry = self._move_from.get(short)
+        if entry is not None and len(entry) > 4 and entry[4] == new:
+            return                                           # this planner's own move
+        if self._expected_revert.get(short) == new:
+            self._expected_revert.pop(short, None)           # its own revert landing
+            return
+        pe = self._sv_predicted_exposure(short)
+        delta = pe[0] if pe is not None and pe[0] > 0.0 else 1e-6
+        _n, base_mean = self._stats.get((short, old), (0, 0.0))
+        self._move_from[short] = (old, delta, window, base_mean, new)
+        logger.info("optimizer.cbandit.external_move_inflight", window=window, knob=short, old=old,
+                    new=new, delta=_rounded(delta))
 
     def _finalize_window(self, window: int) -> Optional[dict]:
         m = self._win_metrics
@@ -2592,6 +2619,7 @@ class CoordinateBanditPlanner(StepVerifyMixin):
                 self._planned_cfg[w + 1] = dict(nxt)
                 self._last_move_window[rshort] = completed
                 self._move_from.pop(rshort, None)
+                self._expected_revert[rshort] = rback
                 logger.info("optimizer.cbandit.reverted", window=completed, knob=rshort,
                             back_to=rback,
                             reason="not confirmed at its predicted effect",
