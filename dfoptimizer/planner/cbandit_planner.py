@@ -828,7 +828,9 @@ class CoordinateBanditPlanner(StepVerifyMixin):
         pe = self._sv_predicted_exposure(short)
         delta = pe[0] if pe is not None and pe[0] > 0.0 else 1e-6
         _n, base_mean = self._stats.get((short, old), (0, 0.0))
-        self._move_from[short] = (old, delta, window, base_mean, new)
+        # Sixth field marks the entry external: `delta` is this node's own exposure bound, not the effect that
+        # justified the move, so futility (`no_detectable_effect_after_n_steps`) must not be judged against it.
+        self._move_from[short] = (old, delta, window, base_mean, new, "external")
         logger.info("optimizer.cbandit.external_move_inflight", window=window, knob=short, old=old,
                     new=new, delta=_rounded(delta))
 
@@ -1254,7 +1256,9 @@ class CoordinateBanditPlanner(StepVerifyMixin):
                 _chg = [c for c in (self._physical_changes if self._physical_latest_cfg is not None
                                     else []) if c[0] == short]
                 if _chg:
-                    _sv = self._sv_verdict(short, old_value, cur, int(_chg[-1][2]), window, delta)
+                    _ext = len(entry) > 5 and entry[5] == "external"
+                    _sv = self._sv_verdict(short, old_value, cur, int(_chg[-1][2]), window,
+                                           None if _ext else delta)
                     if _sv == "confirm":
                         _rec = self._sv_last.get(short, {})
                         logger.info("optimizer.cbandit.move_confirmed", window=window, knob=short, value=cur,

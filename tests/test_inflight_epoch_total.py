@@ -97,3 +97,16 @@ def test_own_move_and_own_revert_are_not_double_registered():
     pl._expected_revert["num_workers"] = 4                                  # its own revert lands
     pl._observed_cfg(102, _vec_metrics(4, 300, 350))
     assert "num_workers" not in pl._move_from
+
+
+def test_external_move_is_not_reverted_as_futile():
+    pl = _planner()
+    last = _feed_epochs(pl, [1.0] * 4)
+    pl._physical_latest_cfg = {"num_workers": 12, "prefetch_factor": 2}
+    change = 2 * EPOCH + 10
+    pl._physical_changes = [("num_workers", 12, change)]
+    pl._move_from["num_workers"] = (4, 1e-6, last, 0.1, 12, "external")
+    # steady wall unchanged and no targeted exposure series: an external move is only judged on measured
+    # worsening, never on the borrowed delta's futility
+    assert pl._unconfirmed_move(last, 10000) is None
+    assert "num_workers" in pl._move_from
