@@ -110,3 +110,32 @@ def test_external_move_is_not_reverted_as_futile():
     # worsening, never on the borrowed delta's futility
     assert pl._unconfirmed_move(last, 10000) is None
     assert "num_workers" in pl._move_from
+
+
+def test_pooled_segments_join_identical_configurations_across_a_reverted_trial():
+    pl = _planner()
+    _feed_epochs(pl, [1.0] * 12)
+    # W 4->12 at 100; PF 2->7 trial at 200, reverted at 260; then bucket-like move of num_workers at 330
+    pl._physical_latest_cfg = {"num_workers": 20, "prefetch_factor": 2}
+    pl._physical_changes = [("num_workers", 12, 100), ("prefetch_factor", 7, 200), ("prefetch_factor", 2, 260),
+                            ("num_workers", 20, 330)]
+    pl._physical_change_old = {("num_workers", 100): 4, ("prefetch_factor", 200): 2, ("prefetch_factor", 260): 7,
+                               ("num_workers", 330): 12}
+    pre, post = pl._sv_move_intervals(330)
+    # before the 12->20 move the configuration (12, 2) held on (100,200] and again on (260,330]
+    assert [tuple(x) for x in pre] == [(100, 200), (260, 330)], pre
+    assert [tuple(x) for x in post] == [(330, float("inf"))], post
+    # the old single-neighbour cut would have used only (260, 330]
+
+
+def test_mechanism_confirmed_move_keeps_blocking_without_epoch_evidence():
+    pl = _planner()
+    _feed_epochs(pl, [1.0] * 3)                      # the run carries epoch identity
+    pl._sv_last["num_workers"] = {"to": 12, "verdict": "collect", "exposure_ci": {"hi": -0.1, "lo": -0.3},
+                                  "epoch_ci": None}
+    entry = (4, 0.2, 1, 0.5, 12)
+    assert pl._sv_mechanism_confirmed("num_workers", entry) is False
+    pl._sv_last["num_workers"]["epoch_ci"] = {"lo": -0.5, "hi": 0.4, "est": -0.05}
+    assert pl._sv_mechanism_confirmed("num_workers", entry) is True
+    pl._sv_last["num_workers"]["epoch_ci"] = {"lo": 0.2, "hi": 0.9, "est": 0.5}
+    assert pl._sv_mechanism_confirmed("num_workers", entry) is False

@@ -245,6 +245,63 @@ class StepVerifyMixin:
             why.update(reachable=True, reason="derived")
         return need, why
 
+    # ------------------------------------------------------------------ configuration-pooled segments
+    def _sv_config_timeline(self) -> list:
+        """[(lo_excl, hi_incl, cfg)] of steps under each applied configuration, from the physical changes.
+
+        A verdict compares the steps under the configuration a move left with the steps under the one it
+        produced. Cutting those at the neighbouring change of ANY knob left a pre-segment of 19 steps after a
+        reverted trial of another knob (compound qual4: W20->36 compared [424,447] with its successor, never
+        resolved). Stretches under an IDENTICAL configuration, even if separated by a trial that was reverted,
+        are the same regime and are pooled instead.
+        """
+        if self._physical_latest_cfg is None:
+            return []
+        changes = sorted((int(st), sh, val) for sh, val, st in self._physical_changes if st is not None)
+        cfg = {}
+        for sh, latest in self._physical_latest_cfg.items():
+            first = next((c for c in changes if c[1] == sh), None)
+            old = self._physical_change_old.get((sh, first[0])) if first is not None else latest
+            cfg[sh] = old
+        out, lo, i = [], 0, 0
+        while i < len(changes):
+            step = changes[i][0]
+            out.append((lo, step, tuple(sorted(cfg.items(), key=lambda kv: kv[0]))))
+            while i < len(changes) and changes[i][0] == step:
+                cfg[changes[i][1]] = changes[i][2]
+                i += 1
+            lo = step
+        out.append((lo, float("inf"), tuple(sorted(cfg.items(), key=lambda kv: kv[0]))))
+        return out
+
+    def _sv_move_intervals(self, change_step: int):
+        """(pre, post) interval lists for the move applied at `change_step`, or None without a timeline."""
+        tl = self._sv_config_timeline()
+        before = next((c for lo, hi, c in tl if lo < change_step <= hi), None)
+        after = next((c for lo, hi, c in tl if lo == change_step), None)
+        if before is None or after is None:
+            return None
+        pre = [(lo, hi) for lo, hi, c in tl if c == before and hi <= change_step]
+        post = [(lo, hi) for lo, hi, c in tl if c == after and lo >= change_step]
+        return (pre, post) if pre and post else None
+
+    def _sv_pool(self, key: str, intervals, steady_only: bool = True):
+        xs, ws = [], []
+        for lo, hi in intervals:
+            x, w = self._sv_segment(key, lo, hi, steady_only=steady_only)
+            if len(x):
+                xs.append(x)
+                ws.append(w)
+        if not xs:
+            return np.array([]), np.array([])
+        return np.concatenate(xs), np.concatenate(ws)
+
+    def _sv_pool_epochs(self, intervals) -> List[float]:
+        out: List[float] = []
+        for lo, hi in intervals:
+            out.extend(self._sv_epoch_means(lo, hi))
+        return out
+
     # ------------------------------------------------------------------ whole-epoch evidence
     _T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228}
 
@@ -315,12 +372,14 @@ class StepVerifyMixin:
         bounds = self._sv_boundaries()
         prev = max([b for b in bounds if b < change_step], default=0)
         nxt = min([b for b in bounds if b > change_step], default=float("inf"))
-        wall_pre, w_pre = self._sv_segment("wall", prev, change_step, steady_only=True)
-        wall_post, w_post = self._sv_segment("wall", change_step, nxt, steady_only=True)
+        iv = self._sv_move_intervals(change_step)
+        pre_iv, post_iv = iv if iv is not None else ([(prev, change_step)], [(change_step, nxt)])
+        wall_pre, w_pre = self._sv_pool("wall", pre_iv)
+        wall_post, w_post = self._sv_pool("wall", post_iv)
         if len(wall_pre) < 1 or len(wall_post) < 1:
             return "collect"
-        exp_pre, wx_pre = self._sv_segment(key, prev, change_step, steady_only=True) if key else (np.array([]), np.array([]))
-        exp_post, wx_post = self._sv_segment(key, change_step, nxt, steady_only=True) if key else (np.array([]), np.array([]))
+        exp_pre, wx_pre = self._sv_pool(key, pre_iv) if key else (np.array([]), np.array([]))
+        exp_post, wx_post = self._sv_pool(key, post_iv) if key else (np.array([]), np.array([]))
         wall_ci = sv.diff_ci(wall_pre, wall_post, w_pre, w_post)
         exp_ci = sv.diff_ci(exp_pre, exp_post, wx_pre, wx_post) if len(exp_pre) and len(exp_post) else None
         verdict = sv.verdict(wall_ci, self._min_samples)
@@ -330,7 +389,7 @@ class StepVerifyMixin:
         # (compound qual3: prefetch 12->17, steady body -0.03 s, epoch total +11 s). A move whose per-epoch
         # mean step time (heads included) is significantly WORSE after the apply is not confirmed and is
         # reverted, whatever the steady-state interval says.
-        epoch_ci = self._sv_epoch_ci(self._sv_epoch_means(prev, change_step), self._sv_epoch_means(change_step, nxt))
+        epoch_ci = self._sv_epoch_ci(self._sv_pool_epochs(pre_iv), self._sv_pool_epochs(post_iv))
         if epoch_ci is not None and epoch_ci["lo"] > 0.0 and verdict in ("confirm", "collect"):
             verdict, reason = "revert", "epoch_total_worse"
         n_post = int(w_post.sum())
@@ -343,7 +402,9 @@ class StepVerifyMixin:
                 if need is not None and n_post >= max(need, int(self._control_steps)):
                     verdict, reason = "revert", "futile:no_detectable_effect_after_%d_steps" % need
         rec = {"window": window, "knob": short, "from": old_value, "to": cur, "applied_step": change_step,
-               "pre_steps": [prev + 1, change_step], "post_until": None if nxt == float("inf") else nxt,
+               "pre_steps": [pre_iv[0][0] + 1, change_step],
+               "post_until": None if post_iv[-1][1] == float("inf") else post_iv[-1][1],
+               "pre_intervals": [[a, b] for a, b in pre_iv], "post_intervals": [[a, None if b == float("inf") else b] for a, b in post_iv],
                "target_series": key, "step_ci": wall_ci, "exposure_ci": exp_ci, "verdict": verdict, "reason": reason,
                "n_post": n_post, "n_pre": int(w_pre.sum()), "epoch_ci": epoch_ci}
         self._sv_last[short] = rec
@@ -413,7 +474,16 @@ class StepVerifyMixin:
         if rec is None or len(entry) < 5 or rec.get("to") != entry[4]:
             return False
         ci = rec.get("exposure_ci")
-        return bool(ci) and ci["hi"] < 0.0 and rec["verdict"] != "revert"
+        if not (bool(ci) and ci["hi"] < 0.0 and rec["verdict"] != "revert"):
+            return False
+        # The targeted exposure falling is not evidence about the whole step: the cost of a move can sit in the
+        # epoch-start stall, outside the steady-state comparison (compound qual3/qual4). A move stops blocking
+        # others only while head-inclusive per-epoch evidence EXISTS and does not show it worse. Without it
+        # (fewer than two complete epochs each side) the move stays in flight.
+        if not self._sv_epoch:
+            return True              # this run carries no epoch identity: nothing head-inclusive to ask for
+        eci = rec.get("epoch_ci")
+        return eci is not None and eci["lo"] <= 0.0
 
     def _sv_others(self, short: str) -> tuple:
         """The rest of the configuration: a refutation holds only while the other knobs are as they were."""
