@@ -1268,6 +1268,18 @@ class CoordinateBanditPlanner(StepVerifyMixin):
                                     reason="the 95% block-bootstrap interval of the step-time change excludes zero (faster)")
                         self._move_from.pop(short, None)
                         continue
+                    if _sv == "keep":
+                        _rec = self._sv_last.get(short, {})
+                        _kk = (short, _rec.get("applied_step"))
+                        if _kk not in self._sv_keep_logged:
+                            self._sv_keep_logged.add(_kk)
+                            logger.info("optimizer.cbandit.move_confirmed", window=window, knob=short, value=cur,
+                                        verdict="confirmed_mechanism", metric="target_exposure_interval",
+                                        step_ci=_rec.get("step_ci"), exposure_ci=_rec.get("exposure_ci"), delta=_rounded(delta),
+                                        reason="after the required samples the step time is unresolved, the targeted exposure fell "
+                                               "(95% interval excludes zero) and the step time is not significantly worse; "
+                                               "kept, navigation continues, verification continues")
+                        continue
                     if _sv == "revert":
                         return short, old_value
                     if _sv == "collect":

@@ -199,7 +199,10 @@ def _feed_exposure(p, rng, pre_exp, post_exp, n_post, wall_sigma=0.03, applied=2
     p.current_values["halo3d.decode_threads"] = 2
 
 
-def test_per_step_keeps_collecting_when_the_exposure_fell_but_the_step_time_is_still_noisy():
+def test_per_step_keeps_collecting_when_the_exposure_fell_but_the_step_time_is_still_noisy(monkeypatch):
+    # v4.0.14 behaviour. v4.0.15 (keep-on-mechanism, USER 2026-10-21) confirms such a move after the required samples:
+    # tests/test_keep_on_mechanism.py::test_exposure_fell_wall_unresolved_is_kept. The rule is switched off here on purpose.
+    monkeypatch.setenv("LIVEFLOW_VERIFY_MECHANISM", "0")
     p = _planner("per_step")
     _feed_exposure(p, np.random.default_rng(2), 0.040, 0.020, 150)
     assert p._unconfirmed_move(4, 3000.0) is None

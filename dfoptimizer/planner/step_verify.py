@@ -167,6 +167,31 @@ def verdict(wall_ci: Optional[dict], min_obs: int) -> str:
     return "collect"
 
 
+def mechanism_confirmed(wall_ci: Optional[dict], exp_ci: Optional[dict], n_post: int, required_steps: int,
+                        min_obs: int) -> bool:
+    """v4.0.15 keep-on-mechanism rule (USER decision 2026-10-21, one general rule).
+
+    True when the step-time verdict is UNRESOLVED after the required samples (enough samples on both sides, the
+    interval still spans zero) AND the targeted layer's exposure fell significantly (its bootstrap interval, built
+    exactly like the step-time one, lies wholly below zero, on at least max(min_obs, 2 L) post samples) AND the
+    step time is not significantly worse (lower bound not above zero).  Never reverts and never overrides a
+    resolved verdict: a resolved-better wall is `confirm`, a resolved-worse wall or a risen exposure is `revert`,
+    both unchanged and decided before this rule is asked.
+    """
+    if wall_ci is None or exp_ci is None:
+        return False
+    for side in ("before", "after"):
+        if wall_ci["n_" + side] < max(min_obs, 2 * wall_ci["L_" + side]):
+            return False                       # the required wall samples are not there yet: keep collecting
+    if wall_ci["lo"] > 0.0 or wall_ci["hi"] < 0.0:
+        return False                           # resolved either way: the ordinary verdict applies
+    if exp_ci["n_after"] < max(min_obs, 2 * exp_ci["L_after"]) or exp_ci["n_before"] < max(min_obs, 2 * exp_ci["L_before"]):
+        return False
+    if n_post < required_steps:
+        return False
+    return exp_ci["hi"] < 0.0
+
+
 # ----------------------------------------------------------------------------------------------
 # side effects
 # ----------------------------------------------------------------------------------------------

@@ -54,6 +54,7 @@ class StepVerifyMixin:
         self._sv_absent_logged = False
         self._sv_epoch: Dict[int, int] = {}       # native window -> writer epoch index (whole-epoch evidence)
         self._sv_epoch_head: set = set()          # windows that contain an epoch's first step
+        self._sv_keep_logged: set = set()         # (knob, applied_step) of moves already reported as kept on mechanism (v4.0.15)
 
     # ------------------------------------------------------------------ ingestion
     def _sv_ingest(self, window: int, m: dict) -> None:
@@ -401,6 +402,17 @@ class StepVerifyMixin:
                 # never before one full window of post-apply steps (the unit the planner decides in)
                 if need is not None and n_post >= max(need, int(self._control_steps)):
                     verdict, reason = "revert", "futile:no_detectable_effect_after_%d_steps" % need
+        # v4.0.15 KEEP-ON-MECHANISM (USER 2026-10-21): wall unresolved after the required samples, the target layer's
+        # exposure fell significantly, wall not significantly worse -> kept, navigation continues. Revert and
+        # worse paths above are untouched; LIVEFLOW_VERIFY_MECHANISM=0 restores v4.0.14 exactly (regression replays).
+        if verdict == "collect" and exp_ci is not None and os.environ.get("LIVEFLOW_VERIFY_MECHANISM", "1") != "0":
+            need = self._sv_futility_steps(exp_pre, wx_pre, float(delta), old_value, cur) if delta else None
+            required = max(int(need or 0), int(self._control_steps), self._min_samples)
+            if sv.mechanism_confirmed(wall_ci, exp_ci, n_post, required, self._min_samples):
+                # "keep" is NOT terminal: the move stays in _move_from and keeps being verified, so a later resolved-worse wall,
+                # epoch_total_worse, own_exposure_rose or futile verdict still reverts it (revert paths unchanged); what changes is
+                # that it no longer blocks navigation (_sv_mechanism_confirmed) and that it is reported as kept on mechanism.
+                verdict, reason = "keep", "confirmed_mechanism"
         rec = {"window": window, "knob": short, "from": old_value, "to": cur, "applied_step": change_step,
                "pre_steps": [pre_iv[0][0] + 1, change_step],
                "post_until": None if post_iv[-1][1] == float("inf") else post_iv[-1][1],
@@ -473,6 +485,8 @@ class StepVerifyMixin:
         rec = self._sv_last.get(short)
         if rec is None or len(entry) < 5 or rec.get("to") != entry[4]:
             return False
+        if rec.get("verdict") == "keep" and rec.get("reason") == "confirmed_mechanism":
+            return True      # v4.0.15: kept on mechanism after the required samples; head-inclusive epoch evidence is not awaited
         ci = rec.get("exposure_ci")
         if not (bool(ci) and ci["hi"] < 0.0 and rec["verdict"] != "revert"):
             return False
